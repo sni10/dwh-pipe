@@ -1,18 +1,24 @@
--- Сборка одной порции слоя 2: драйверы с версиями [lo, hi]. Параметры подставляет worker.py.
--- ponytail: правые таблицы ASOF грузятся в память целиком; на сотнях млн строк — фильтровать по ключам порции
+-- Сборка одной порции слоя 2: драйверы шарда (order_id % shards = shard) с версиями [lo, hi].
+-- Параметры подставляет worker.py. Большие таблицы справа читаются только по ключам порции → память ~ размер порции.
 INSERT INTO dwh.wide_history
 WITH
     {lo:UInt128} AS lo,
     {hi:UInt128} AS hi,
+    {shards:UInt16} AS shards,
+    {shard:UInt16} AS shard,
     drivers AS (
         -- ev_ts = commit_ts драйвера: у снапшота (version 0) это время чтения, а не 1970 → TTL и партиции корректны
         SELECT DISTINCT order_id, version AS ev_version, commit_ts AS ev_ts, tbl FROM (
-                  SELECT order_id, version, commit_ts, 'orders'      AS tbl FROM dwh.orders_raw      WHERE version BETWEEN lo AND hi AND commit_ts >= version_ts(lo)
-        UNION ALL SELECT order_id, version, commit_ts, 'order_items' AS tbl FROM dwh.order_items_raw WHERE version BETWEEN lo AND hi AND commit_ts >= version_ts(lo)
-        UNION ALL SELECT order_id, version, commit_ts, 'payments'    AS tbl FROM dwh.payments_raw    WHERE version BETWEEN lo AND hi AND commit_ts >= version_ts(lo)
-        UNION ALL SELECT order_id, version, commit_ts, 'shipments'   AS tbl FROM dwh.shipments_raw   WHERE version BETWEEN lo AND hi AND commit_ts >= version_ts(lo)
+                  SELECT order_id, version, commit_ts, 'orders'      AS tbl FROM dwh.orders_raw      WHERE version BETWEEN lo AND hi AND commit_ts >= version_ts(lo) AND order_id % shards = shard
+        UNION ALL SELECT order_id, version, commit_ts, 'order_items' AS tbl FROM dwh.order_items_raw WHERE version BETWEEN lo AND hi AND commit_ts >= version_ts(lo) AND order_id % shards = shard
+        UNION ALL SELECT order_id, version, commit_ts, 'payments'    AS tbl FROM dwh.payments_raw    WHERE version BETWEEN lo AND hi AND commit_ts >= version_ts(lo) AND order_id % shards = shard
+        UNION ALL SELECT order_id, version, commit_ts, 'shipments'   AS tbl FROM dwh.shipments_raw   WHERE version BETWEEN lo AND hi AND commit_ts >= version_ts(lo) AND order_id % shards = shard
         )
     ),
+    -- ключи порции: по ним фильтруются большие правые таблицы (поиск по первичному ключу)
+    batch_orders    AS (SELECT DISTINCT order_id FROM drivers),
+    batch_products  AS (SELECT DISTINCT product_id FROM dwh.order_items_raw WHERE order_id IN (SELECT order_id FROM batch_orders)),
+    batch_customers AS (SELECT DISTINCT customer_id FROM dwh.orders_raw WHERE order_id IN (SELECT order_id FROM batch_orders)),
     -- проведённые платежи заказа на момент события
     pays AS (
         SELECT order_id, ev_version, count() AS payments_count, sum(amt) AS payments_total
@@ -22,7 +28,7 @@ WITH
                    argMax(pr.status, pr.version)     AS st,
                    argMax(pr.is_deleted, pr.version) AS del
             FROM (SELECT DISTINCT order_id, ev_version FROM drivers) AS d
-            INNER JOIN (SELECT * FROM dwh.payments_raw WHERE order_id IN (SELECT order_id FROM drivers)) AS pr
+            INNER JOIN (SELECT * FROM dwh.payments_raw WHERE order_id IN (SELECT order_id FROM batch_orders)) AS pr
                 ON pr.order_id = d.order_id
             WHERE pr.version <= d.ev_version
             GROUP BY d.order_id, d.ev_version, pr.payment_id
@@ -40,7 +46,7 @@ WITH
                argMax(i.is_deleted, i.version) AS item_deleted,
                max(i.version)                  AS item_version
         FROM drivers AS d
-        INNER JOIN (SELECT * FROM dwh.order_items_raw WHERE order_id IN (SELECT order_id FROM drivers)) AS i
+        INNER JOIN (SELECT * FROM dwh.order_items_raw WHERE order_id IN (SELECT order_id FROM batch_orders)) AS i
             ON i.order_id = d.order_id
         WHERE i.version <= d.ev_version
         GROUP BY d.order_id, d.ev_version, d.ev_ts, d.tbl, i.order_item_id
@@ -95,16 +101,22 @@ SELECT
     st.qty           AS stock_qty
 FROM items AS it
 LEFT JOIN pays AS pa ON pa.order_id = it.order_id AND pa.ev_version = it.ev_version
-ASOF LEFT JOIN dwh.orders_raw    AS o   ON o.order_id = it.order_id           AND it.ev_version >= o.version
-ASOF LEFT JOIN dwh.customers_raw  AS cu  ON cu.customer_id = o.customer_id     AND it.ev_version >= cu.version
-ASOF LEFT JOIN dwh.products_raw   AS p   ON p.product_id = it.product_id       AND it.ev_version >= p.version
+ASOF LEFT JOIN (SELECT * FROM dwh.orders_raw    WHERE order_id    IN (SELECT order_id    FROM batch_orders))    AS o
+    ON o.order_id = it.order_id AND it.ev_version >= o.version
+ASOF LEFT JOIN (SELECT * FROM dwh.customers_raw WHERE customer_id IN (SELECT customer_id FROM batch_customers)) AS cu
+    ON cu.customer_id = o.customer_id AND it.ev_version >= cu.version
+ASOF LEFT JOIN (SELECT * FROM dwh.products_raw  WHERE product_id  IN (SELECT product_id  FROM batch_products))  AS p
+    ON p.product_id = it.product_id AND it.ev_version >= p.version
+-- ponytail: малые справочники (категории, бренды, поставщики, склады) читаются целиком; вырастут — фильтровать так же
 ASOF LEFT JOIN dwh.categories_raw AS c   ON c.category_id = p.category_id      AND it.ev_version >= c.version
 ASOF LEFT JOIN dwh.categories_raw AS pc  ON pc.category_id = c.parent_id       AND it.ev_version >= pc.version
 ASOF LEFT JOIN dwh.brands_raw     AS b   ON b.brand_id = p.brand_id            AND it.ev_version >= b.version
 ASOF LEFT JOIN dwh.suppliers_raw  AS s   ON s.supplier_id = p.supplier_id      AND it.ev_version >= s.version
-ASOF LEFT JOIN dwh.payments_raw   AS pay ON pay.order_id = it.order_id         AND it.ev_version >= pay.version
-ASOF LEFT JOIN dwh.shipments_raw  AS sh  ON sh.order_id = it.order_id          AND it.ev_version >= sh.version
+ASOF LEFT JOIN (SELECT * FROM dwh.payments_raw  WHERE order_id    IN (SELECT order_id    FROM batch_orders))    AS pay
+    ON pay.order_id = it.order_id AND it.ev_version >= pay.version
+ASOF LEFT JOIN (SELECT * FROM dwh.shipments_raw WHERE order_id    IN (SELECT order_id    FROM batch_orders))    AS sh
+    ON sh.order_id = it.order_id AND it.ev_version >= sh.version
 ASOF LEFT JOIN dwh.warehouses_raw AS w   ON w.warehouse_id = sh.warehouse_id   AND it.ev_version >= w.version
-ASOF LEFT JOIN dwh.stock_raw      AS st  ON st.product_id = it.product_id AND st.warehouse_id = sh.warehouse_id
-                                          AND it.ev_version >= st.version
+ASOF LEFT JOIN (SELECT * FROM dwh.stock_raw     WHERE product_id  IN (SELECT product_id  FROM batch_products))  AS st
+    ON st.product_id = it.product_id AND st.warehouse_id = sh.warehouse_id AND it.ev_version >= st.version
 SETTINGS join_use_nulls = 1

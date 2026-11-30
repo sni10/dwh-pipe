@@ -72,6 +72,7 @@ services:
     command: ["python", "-u", "/app/worker.py"]
     environment:
       CH_URL: http://clickhouse:8123
+      SHARDS: ${SHARDS:-4}  # заказы делятся по order_id % SHARDS, по потоку на шард
     volumes:
       - ./layer2:/app:ro
     mem_limit: 128m
