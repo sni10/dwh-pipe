@@ -129,6 +129,7 @@ sequenceDiagram
 - Оплаты: `order_total`, `payments_count`, `payments_total` на момент события — недоплата видна как `payments_total < order_total`.
 - Строки порождают события `orders`, `order_items`, `payments`, `shipments`. Справочники новых строк не порождают — только подтягиваются ASOF JOIN'ом (`последняя версия ≤ version события`).
 - `wide_history` — все версии, `wide_current` — актуальное (`FINAL` или `argMax`).
+- Масштабирование: `SHARDS=8 docker compose up -d layer2` — заказы делятся по `order_id % SHARDS`, по потоку на шард, без брокера. На нескольких машинах — одинаковый `SHARDS`, разные `SHARD_IDS` (например `0,1` и `2,3`).
 
 ## Файлы
 
