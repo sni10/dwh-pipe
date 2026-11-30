@@ -95,5 +95,14 @@ CREATE TABLE debezium_heartbeat (
 CREATE EVENT dwh_heartbeat ON SCHEDULE EVERY 5 SECOND
 DO REPLACE INTO shop.debezium_heartbeat (id, ts) VALUES (1, NOW(6));
 
+-- Сигналы Debezium: INSERT строки 'execute-snapshot' → инкрементальный снапшот таблицы без остановки потока.
+-- Debezium сам пишет сюда отметки окон снапшота, поэтому ему нужен INSERT.
+CREATE TABLE debezium_signal (
+    id   VARCHAR(64) PRIMARY KEY,
+    type VARCHAR(32) NOT NULL,
+    data TEXT NULL
+);
+
 CREATE USER 'debezium'@'%' IDENTIFIED BY 'dbz';
 GRANT SELECT, RELOAD, SHOW DATABASES, REPLICATION SLAVE, REPLICATION CLIENT, LOCK TABLES ON *.* TO 'debezium'@'%';
+GRANT INSERT ON shop.debezium_signal TO 'debezium'@'%';
