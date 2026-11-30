@@ -25,7 +25,7 @@
 
 1. MySQL записывает каждое изменение в свой журнал — **binlog**. Это он делает и без нас, для реплик.
 2. **Debezium** читает binlog как ещё одна реплика и отправляет каждое изменение в **Kafka**. Все таблицы — в одну очередь, строго в порядке коммитов.
-3. **ClickHouse** забирает изменения из Kafka и раскладывает по таблицам `*_raw` — это **слой 1**.
+3. **ClickHouse** забирает изменения из Kafka — это **слой 1**: все таблицы MySQL кладёт в одну общую таблицу `cdc_raw`, а таблицы, нужные витрине, ещё и раскладывает по типизированным `*_raw`.
 4. **Воркер** (`layer2/worker.py`) собирает из слоя 1 витрину `wide_history` — это **слой 2**.
 
 ```mermaid
@@ -41,6 +41,7 @@ flowchart LR
 
     subgraph ClickHouse
         Q[cdc_queue<br/>Kafka engine] --> E[cdc_events<br/>Null · version]
+        E --> CR[(cdc_raw<br/>все таблицы · JSON)]
         E --> R1[(orders_raw)]
         E --> R2[(products_raw)]
         E --> R3[(... _raw)]
@@ -68,6 +69,7 @@ flowchart LR
 | **снапшот** | разовая выгрузка всего, что уже лежит в таблице (а не только новых изменений) |
 | **ASOF JOIN** | подставить запись справочника в том виде, какой она была на момент события: последнюю версию не позже события |
 | **витрина** | `dwh.wide_history` — одна широкая таблица, где всё уже склеено |
+| **`cdc_raw`** | общая таблица слоя 1: все версии строк всех таблиц MySQL, строка целиком в колонке `data` |
 
 ## Запуск
 
@@ -151,7 +153,14 @@ bash reconcile.sh                          # сверка MySQL vs ClickHouse: �
 
 ## Слой 1: все версии строк
 
-Таблицы `dwh.<таблица>_raw` — по одной на каждую таблицу MySQL. На каждое изменение строки — одна запись: полная копия строки после изменения + служебные колонки:
+На каждое изменение строки — одна запись: полная копия строки после изменения + служебные колонки. Лежит в двух видах:
+
+| таблица | что в ней | зачем |
+|---|---|---|
+| `dwh.cdc_raw` | **все** таблицы MySQL; строка целиком в колонке `data` (JSON), ключ строки — в `pk` | новая таблица или колонка в MySQL — ничего не надо делать в ClickHouse |
+| `dwh.<таблица>_raw` | только таблицы витрины (сейчас 11), каждая колонка отдельно и со своим типом | быстрые запросы и сборка витрины |
+
+Служебные колонки у обоих одинаковые:
 
 | колонка | что |
 |---|---|
@@ -175,7 +184,18 @@ WHERE version <= us_to_version(toUnixTimestamp64Micro(toDateTime64('2026-11-30 0
 GROUP BY product_id;
 ```
 
+То же из общей таблицы — по имени таблицы, колонки берутся из `data`:
+
+```sql
+SELECT pk, argMax(toDecimal64(data.price::String, 2), version) AS price
+FROM dwh.cdc_raw WHERE tbl = 'products'
+GROUP BY pk
+HAVING argMax(is_deleted, version) = 0;
+```
+
 Дубли из Kafka не страшны: у повторной доставки та же версия, при чтении она схлопывается.
+
+**Почему общая таблица.** Если на каждую таблицу MySQL держать свою `*_raw`, то при сотнях таблиц каждая пачка из Kafka разлетается сотнями мелких вставок, и ClickHouse захлёбывается слиянием кусков. Замер на 150 таблицах ([TZ.md](TZ.md), п. 14a): с общей таблицей кусков и слияний в ~10 раз меньше, процессора −20%. Цена — запросы к ней примерно вдвое медленнее типизированных, поэтому таблицы витрины остаются типизированными.
 
 ## Версия
 
@@ -270,34 +290,17 @@ SHARDS=8 docker compose up -d layer2
 
 Пример — таблица оценок поставщиков `shop.supplier_ratings (supplier_id, rating, reviews)`.
 
-Сначала понять, какой случай:
+Поток читает всю базу `shop`, и все её таблицы сами попадают в `dwh.cdc_raw`. Поэтому в ClickHouse ничего создавать не нужно. Какой случай:
 
 | Случай | Что делать |
 |---|---|
-| Таблицу только создают, данных в ней ещё нет | Шаг 1, и всё. Всё, что в неё запишут, само придёт через поток. |
-| В таблице **уже лежат данные**, которых ClickHouse не видел: таблицу раньше не забирали, подключаем старую, перезаливка после сбоя | Шаги 1, 2, 3. |
+| Таблицу только создают, данных в ней ещё нет | **Ничего.** Всё, что в неё запишут, само придёт в `cdc_raw`. |
+| Таблица **уже есть в MySQL и в ней лежат данные**, которых ClickHouse не видел: таблицу раньше не забирали, перезаливка после сбоя | **Шаг 1** (одна команда) и шаг 2 — сверить. |
+| Таблица нужна в витрине | Дополнительно — «Если таблица нужна в витрине» ниже. |
 
-### Шаг 1. Создать таблицу в ClickHouse
+Таблица должна быть в базе `shop`. Если она в другой базе MySQL — сначала добавить эту базу в `database.include.list` в `debezium/shop.json`.
 
-Без неё изменения таблицы будут приходить, но никуда не запишутся. Нужны две команды: сама таблица и правило, которое раскладывает в неё события из потока.
-
-```sql
-CREATE TABLE dwh.supplier_ratings_raw (
-    supplier_id UInt64, rating Decimal(18, 2), reviews Int32,                              -- колонки из MySQL
-    version UInt128, is_deleted UInt8, op LowCardinality(String), commit_ts DateTime64(6)  -- служебные, у всех одинаковые
-) ENGINE = MergeTree PARTITION BY toYYYYMM(commit_ts) ORDER BY (supplier_id, version);
-
-CREATE MATERIALIZED VIEW dwh.supplier_ratings_raw_mv TO dwh.supplier_ratings_raw AS
-SELECT JSONExtractUInt(raw, 'supplier_id') AS supplier_id,
-       j_dec(raw, 'rating')                AS rating,
-       JSONExtractInt(raw, 'reviews')      AS reviews,
-       version, op = 'd' AS is_deleted, op, commit_ts
-FROM dwh.cdc_events WHERE tbl = 'supplier_ratings';
-```
-
-Эти же команды дописать в `clickhouse/init.sql` — чтобы таблица создавалась при чистом старте.
-
-### Шаг 2. Выгрузить старые данные
+### Шаг 1. Выгрузить данные, которые уже лежат в таблице
 
 Одна строка в MySQL:
 
@@ -306,7 +309,7 @@ INSERT INTO shop.debezium_signal (id, type, data)
 VALUES (UUID(), 'execute-snapshot', '{"data-collections": ["shop.supplier_ratings"], "type": "incremental"}');
 ```
 
-Debezium прочитает таблицу целиком, по 10 000 строк за раз, и отправит строки в ClickHouse. Остальной поток при этом не останавливается. Когда закончит — в `docker compose logs connect` появится:
+Debezium прочитает таблицу целиком, по 10 000 строк за раз, и отправит строки в ClickHouse — они лягут в `dwh.cdc_raw`. Новые изменения таблицы и так идут туда же через поток, а остальной поток при выгрузке не останавливается. Когда закончит — в `docker compose logs connect` появится:
 
 ```
 incremental snapshotting of table 'shop.supplier_ratings' finished
@@ -314,7 +317,7 @@ incremental snapshotting of table 'shop.supplier_ratings' finished
 
 На стенде 50 000 строк выгрузились за ~1.5 с.
 
-### Шаг 3. Сверить
+### Шаг 2. Сверить
 
 ```sql
 -- MySQL
@@ -322,8 +325,8 @@ SELECT COUNT(*), SUM(rating) FROM shop.supplier_ratings;
 
 -- ClickHouse: последняя версия каждой строки, без удалённых
 SELECT count(), sum(r) FROM (
-    SELECT argMax(rating, version) AS r, argMax(is_deleted, version) AS d
-    FROM dwh.supplier_ratings_raw GROUP BY supplier_id
+    SELECT argMax(toDecimal64(data.rating::String, 2), version) AS r, argMax(is_deleted, version) AS d
+    FROM dwh.cdc_raw WHERE tbl = 'supplier_ratings' GROUP BY pk
 ) WHERE d = 0;
 ```
 
@@ -344,7 +347,25 @@ SELECT count(), sum(r) FROM (
 
 ### Если таблица нужна в витрине
 
-Добавить её в `layer2/wide_build.sql` и пересобрать витрину с нуля:
+Витрина собирается из типизированных таблиц, поэтому для неё нужна своя `*_raw`: сама таблица и правило, которое раскладывает в неё события из потока.
+
+```sql
+CREATE TABLE dwh.supplier_ratings_raw (
+    supplier_id UInt64, rating Decimal(18, 2), reviews Int32,                              -- колонки из MySQL
+    version UInt128, is_deleted UInt8, op LowCardinality(String), commit_ts DateTime64(6)  -- служебные, у всех одинаковые
+) ENGINE = MergeTree PARTITION BY toYYYYMM(commit_ts) ORDER BY (supplier_id, version);
+
+CREATE MATERIALIZED VIEW dwh.supplier_ratings_raw_mv TO dwh.supplier_ratings_raw AS
+SELECT JSONExtractUInt(raw, 'supplier_id') AS supplier_id,
+       j_dec(raw, 'rating')                AS rating,
+       JSONExtractInt(raw, 'reviews')      AS reviews,
+       version, op = 'd' AS is_deleted, op, commit_ts
+FROM dwh.cdc_events WHERE tbl = 'supplier_ratings';
+```
+
+Эти же команды дописать в `clickhouse/init.sql` — чтобы таблица создавалась при чистом старте. Создать её **до** выгрузки (шаг 1): правило ловит только события, пришедшие после его создания.
+
+Дальше добавить таблицу в `layer2/wide_build.sql` и пересобрать витрину с нуля:
 
 ```sql
 TRUNCATE TABLE dwh.wide_progress;
@@ -367,7 +388,7 @@ TRUNCATE TABLE dwh.wide_progress;
 | `mysql/init.sql` | схема, heartbeat, таблица сигналов, пользователь Debezium |
 | `mysql/load.sql` | `seed(n)`, `churn(n)` — генерация данных и нагрузки |
 | `debezium/shop.json` | коннектор |
-| `clickhouse/init.sql` | версия, приём из Kafka, слой 1, watermark |
+| `clickhouse/init.sql` | версия, приём из Kafka, слой 1 (`cdc_raw` и типизированные `*_raw`), watermark |
 | `clickhouse/layer2.sql` | таблицы витрины, прогресс воркера, `wide_status` |
 | `clickhouse/low-memory*.xml` | настройки памяти ClickHouse |
 | `layer2/worker.py` | воркер: собирает витрину (только stdlib) |
