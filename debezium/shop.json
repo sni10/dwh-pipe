@@ -12,6 +12,8 @@
   "schema.history.internal.kafka.bootstrap.servers": "kafka:9092",
   "schema.history.internal.kafka.topic": "dwh.schema-history",
   "snapshot.mode": "initial",
+  "signal.data.collection": "shop.debezium_signal",
+  "incremental.snapshot.chunk.size": "10000",
   "decimal.handling.mode": "string",
   "tombstones.on.delete": "false",
   "key.converter": "org.apache.kafka.connect.json.JsonConverter",
