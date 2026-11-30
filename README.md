@@ -62,6 +62,8 @@ bash reconcile.sh                                                            # �
 
 MySQL `3306` (root / root) · ClickHouse `8123`, `9000` (dwh / dwh) · Debezium `8083`. Память: ~2.9 ГБ на пике без MySQL.
 
+Windows: `reconcile.sh` запускать из **Git Bash**. `bash` в PowerShell — это WSL, там docker работает, только если в Docker Desktop включена WSL integration.
+
 Состояние: `SELECT * FROM dwh.cdc_status` — слой 1, `SELECT * FROM dwh.wide_status` — витрина (`lag_sec` — отставание от MySQL).
 
 ## Пример: один заказ
