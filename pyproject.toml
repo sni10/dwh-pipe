@@ -1,0 +1,17 @@
+[project]
+name = "dwh-pipe"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = []
+
+# Release versions come from Conventional Commits on main (python-semantic-release in CI):
+# fix/perf -> patch, feat -> minor, "!" / BREAKING CHANGE -> major (minor while < 1.0). Source of truth: git tags vX.Y.Z.
+[tool.semantic_release]
+tag_format = "v{version}"
+commit_parser = "conventional"
+allow_zero_version = true
+major_on_zero = false
+
+[tool.semantic_release.branches.main]
+match = "main"
+prerelease = false

@@ -1,0 +1,70 @@
+# Push and pull request to main/dev: commit messages (Conventional Commits) + config checks (no tests yet).
+# Push to main only, after green checks: semantic release (tag vX.Y.Z + GitHub Release, if commits warrant one).
+name: ci
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  commits:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Lint commit messages
+        env:
+          FROM: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          TO: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          # first push of a branch has no "before": lint just the pushed commit
+          if [ -z "$FROM" ] || [ "$FROM" = "0000000000000000000000000000000000000000" ]; then FROM="$TO~1"; fi
+          # the very first commit of the repo has no parent: lint just it
+          if git rev-parse -q --verify "$FROM^{commit}" >/dev/null; then RANGE="--from $FROM --to $TO"; else RANGE="--last"; fi
+          npx --yes -p @commitlint/cli@21 -p @commitlint/config-conventional@21 \
+            commitlint $RANGE --verbose
+
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: docker-compose.yml is valid
+        run: docker compose config --quiet
+      - name: Layer 2 worker compiles
+        run: python3 -m py_compile layer2/worker.py
+      - name: Shell scripts parse
+        run: bash -n reconcile.sh
+      - name: Debezium connector config is valid JSON
+        run: python3 -m json.tool debezium/shop.json > /dev/null
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [commits, check]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # tag + GitHub Release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}  # a branch, not a detached HEAD: semantic release needs it
+          fetch-depth: 0
+      - name: Release exactly the tested commit, even if main moved on meanwhile
+        run: git reset --hard ${{ github.sha }}
+      - uses: python-semantic-release/python-semantic-release@v10.7.0
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          commit: false  # version lives in git tags, nothing is committed back to main
+          tag: true
+          push: true
+          changelog: false
+          vcs_release: true
