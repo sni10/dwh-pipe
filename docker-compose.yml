@@ -46,8 +46,8 @@ services:
       CONFIG_STORAGE_TOPIC: connect_configs
       OFFSET_STORAGE_TOPIC: connect_offsets
       STATUS_STORAGE_TOPIC: connect_statuses
-      HEAP_OPTS: -Xms256m -Xmx768m  # по умолчанию в образе -Xmx2G
-    mem_limit: 1280m
+      HEAP_OPTS: -Xms128m -Xmx512m  # по умолчанию в образе -Xmx2G
+    mem_limit: 896m  # куча 512m + ~350m вне кучи; на 768m работал впритык
     ports: ["8083:8083"]
     healthcheck:
       test: ["CMD", "curl", "-sf", "localhost:8083/connectors"]
@@ -73,6 +73,7 @@ services:
     environment:
       CH_URL: http://clickhouse:8123
       SHARDS: ${SHARDS:-4}  # заказы делятся по order_id % SHARDS, по потоку на шард
+      BATCH: ${BATCH:-10000}  # событий на порцию шарда: меньше — ниже пик памяти ClickHouse, больше проходов
     volumes:
       - ./layer2:/app:ro
     mem_limit: 128m
@@ -88,5 +89,7 @@ services:
     ports: ["8123:8123", "9000:9000"]
     volumes:
       - ./clickhouse:/docker-entrypoint-initdb.d:ro  # init.sql (слой 1), затем layer2.sql
+      - ./clickhouse/low-memory.xml:/etc/clickhouse-server/config.d/low-memory.xml:ro
+      - ./clickhouse/low-memory-profile.xml:/etc/clickhouse-server/users.d/low-memory-profile.xml:ro
     ulimits:
       nofile: { soft: 262144, hard: 262144 }

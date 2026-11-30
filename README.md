@@ -67,7 +67,7 @@ bash reconcile.sh                          # сверка MySQL vs ClickHouse: �
 | ClickHouse | 8123, 9000 | dwh / dwh |
 | Debezium REST | 8083 | — |
 
-Память: ~6 ГБ под контейнеры (лимиты в `docker-compose.yml`).
+Память: ~2.9 ГБ на пике, ~2 ГБ в простое без MySQL (замер в [TZ.md](TZ.md), п. 14a; лимиты в `docker-compose.yml`, настройки ClickHouse — `clickhouse/low-memory*.xml`).
 
 ## Версионирование
 

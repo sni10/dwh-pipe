@@ -1,0 +1,16 @@
+<!-- Небольшой сервер: кэши по умолчанию рассчитаны на десятки ГБ RAM, системные логи держат память, CPU и диск. -->
+<clickhouse>
+    <mark_cache_size>134217728</mark_cache_size>            <!-- 128 МБ, по умолчанию до 5 ГБ -->
+    <index_mark_cache_size>67108864</index_mark_cache_size> <!-- 64 МБ -->
+    <uncompressed_cache_size>0</uncompressed_cache_size>
+    <index_uncompressed_cache_size>0</index_uncompressed_cache_size>
+
+    <!-- диагностические логи; query_log оставлен -->
+    <metric_log remove="1"/>
+    <asynchronous_metric_log remove="1"/>
+    <trace_log remove="1"/>
+    <text_log remove="1"/>
+    <processors_profile_log remove="1"/>
+    <query_views_log remove="1"/>
+    <part_log remove="1"/>
+</clickhouse>
