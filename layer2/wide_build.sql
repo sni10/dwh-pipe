@@ -6,14 +6,19 @@ WITH
     {hi:UInt128} AS hi,
     {shards:UInt16} AS shards,
     {shard:UInt16} AS shard,
+    -- Один драйвер на транзакцию заказа — её последнее событие. Промежуточные состояния внутри транзакции
+    -- снаружи никто не видел, а строк было бы 1+2+…+N на заказ из N позиций.
+    -- Транзакция = время коммита (старшие биты версии, у всех её событий одно); снапшот (версия 0) — один драйвер на заказ.
+    -- ev_ts = commit_ts драйвера: у снапшота это время чтения, а не 1970 → TTL и партиции корректны.
+    -- ponytail: транзакция, разрезанная границей порции, даст одну лишнюю промежуточную строку — безвредно
     drivers AS (
-        -- ev_ts = commit_ts драйвера: у снапшота (version 0) это время чтения, а не 1970 → TTL и партиции корректны
-        SELECT DISTINCT order_id, version AS ev_version, commit_ts AS ev_ts, tbl FROM (
+        SELECT order_id, max(version) AS ev_version, max(commit_ts) AS ev_ts, argMax(tbl, version) AS tbl FROM (
                   SELECT order_id, version, commit_ts, 'orders'      AS tbl FROM dwh.orders_raw      WHERE version BETWEEN lo AND hi AND commit_ts >= version_ts(lo) AND order_id % shards = shard
         UNION ALL SELECT order_id, version, commit_ts, 'order_items' AS tbl FROM dwh.order_items_raw WHERE version BETWEEN lo AND hi AND commit_ts >= version_ts(lo) AND order_id % shards = shard
         UNION ALL SELECT order_id, version, commit_ts, 'payments'    AS tbl FROM dwh.payments_raw    WHERE version BETWEEN lo AND hi AND commit_ts >= version_ts(lo) AND order_id % shards = shard
         UNION ALL SELECT order_id, version, commit_ts, 'shipments'   AS tbl FROM dwh.shipments_raw   WHERE version BETWEEN lo AND hi AND commit_ts >= version_ts(lo) AND order_id % shards = shard
         )
+        GROUP BY order_id, version_ts(version)
     ),
     -- ключи порции: по ним фильтруются большие правые таблицы (поиск по первичному ключу)
     batch_orders    AS (SELECT DISTINCT order_id FROM drivers),
@@ -36,7 +41,7 @@ WITH
         WHERE del = 0 AND st = 'captured'
         GROUP BY order_id, ev_version
     ),
-    -- состояние позиций заказа на момент события; удалённую позицию выдаём только в событии её удаления
+    -- состояние позиций заказа на момент события; удалённую позицию выдаём только в транзакции её удаления
     items AS (
         SELECT d.order_id AS order_id, d.ev_version AS ev_version, d.ev_ts AS ev_ts, d.tbl AS event_table,
                i.order_item_id AS order_item_id,
@@ -50,7 +55,7 @@ WITH
             ON i.order_id = d.order_id
         WHERE i.version <= d.ev_version
         GROUP BY d.order_id, d.ev_version, d.ev_ts, d.tbl, i.order_item_id
-        HAVING item_deleted = 0 OR item_version = ev_version
+        HAVING item_deleted = 0 OR version_ts(item_version) = version_ts(ev_version)
     )
 SELECT
     it.order_item_id AS order_item_id,
