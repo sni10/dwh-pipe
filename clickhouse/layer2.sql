@@ -72,14 +72,22 @@ CREATE MATERIALIZED VIEW dwh.wide_current_mv TO dwh.wide_current AS
 SELECT * FROM dwh.wide_history;
 
 
--- Прогресс сборщика (layer2/worker.py): следующая несобранная версия драйвера
+-- Прогресс сборщика (layer2/worker.py): следующая несобранная версия драйвера для каждого шарда.
+-- Ключ (shards, shard): при смене числа шардов новые ключи стартуют с минимума по старым.
 CREATE TABLE dwh.wide_progress (
+    shards  UInt16,
+    shard   UInt16,
     next_lo UInt128,
     ts      DateTime64(6) DEFAULT now64(6)
-) ENGINE = MergeTree ORDER BY ts;
+) ENGINE = ReplacingMergeTree(next_lo) ORDER BY (shards, shard);
 
--- Мониторинг (ТЗ п. 12): до какого момента собрана витрина
+-- Мониторинг (ТЗ п. 12): до какого момента собрана витрина — по самому отстающему шарду текущей конфигурации
 CREATE VIEW dwh.wide_status AS
-SELECT version_ts(max(next_lo)) AS built_to_ts,
-       dateDiff('millisecond', built_to_ts, now64(6)) / 1000 AS lag_sec
-FROM dwh.wide_progress;
+SELECT version_ts(min(m)) AS built_to_ts,
+       dateDiff('millisecond', built_to_ts, now64(6)) / 1000 AS lag_sec,
+       count() AS shards_running
+FROM (
+    SELECT max(next_lo) AS m FROM dwh.wide_progress
+    WHERE shards = (SELECT argMax(shards, ts) FROM dwh.wide_progress)
+    GROUP BY shard
+);

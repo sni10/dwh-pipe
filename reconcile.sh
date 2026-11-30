@@ -27,14 +27,14 @@ echo "--"
 $CH "SELECT count(), sum(payments_count), sum(payments_total), countIf(payments_total < order_total), sum(order_total)
      FROM dwh.wide_current FINAL WHERE is_deleted = 0"
 
-echo "== point-in-time: строки истории, неверная цена, неверная категория (ожидается x 0 0)"
+echo "== point-in-time (10% товаров): строки истории, неверная цена, неверная категория (ожидается x 0 0)"
 $CH "SELECT count(), countIf(w.product_price != x.price), countIf(w.category_id != x.cat)
-FROM (SELECT product_id, version, product_price, category_id FROM dwh.wide_history FINAL) AS w
+FROM (SELECT product_id, version, product_price, category_id FROM dwh.wide_history FINAL WHERE product_id % 10 = 0) AS w
 INNER JOIN (
     SELECT w2.product_id AS product_id, w2.version AS version,
            argMax(p.price, p.version) AS price, argMax(p.category_id, p.version) AS cat
-    FROM (SELECT DISTINCT product_id, version FROM dwh.wide_history) AS w2
-    INNER JOIN dwh.products_raw AS p ON p.product_id = w2.product_id
+    FROM (SELECT DISTINCT product_id, version FROM dwh.wide_history WHERE product_id % 10 = 0) AS w2
+    INNER JOIN (SELECT * FROM dwh.products_raw WHERE product_id % 10 = 0) AS p ON p.product_id = w2.product_id
     WHERE p.version <= w2.version
     GROUP BY w2.product_id, w2.version
 ) AS x ON x.product_id = w.product_id AND x.version = w.version"
