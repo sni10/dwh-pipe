@@ -23,6 +23,7 @@ ENGINE = Kafka SETTINGS
 
 CREATE TABLE dwh.cdc_events (
     tbl       LowCardinality(String),
+    pk        String,                   -- ключ сообщения Kafka = первичный ключ строки MySQL ({"product_id":569})
     op        LowCardinality(String),
     version   UInt128,
     commit_ts DateTime64(6),
@@ -32,6 +33,7 @@ CREATE TABLE dwh.cdc_events (
 CREATE MATERIALIZED VIEW dwh.cdc_events_mv TO dwh.cdc_events AS
 SELECT
     JSONExtractString(raw, '__table') AS tbl,
+    _key                              AS pk,
     JSONExtractString(raw, '__op')    AS op,
     -- ТЗ п. 5.3: снапшот = версия 0
     if(op = 'r', toUInt128(0),
@@ -51,6 +53,27 @@ CREATE TABLE dwh.cdc_progress (
 
 CREATE MATERIALIZED VIEW dwh.cdc_progress_mv TO dwh.cdc_progress AS
 SELECT 0 AS k, max(version) AS version FROM dwh.cdc_events;
+
+-- ===== Общий слой 1: все таблицы MySQL в одной таблице =====
+-- Новая таблица или колонка в MySQL не требуют DDL здесь: строка целиком лежит в data.
+-- Одна вставка на пачку из Kafka вместо вставки в каждую *_raw → нет лавины мелких кусков на 150 таблицах.
+-- Типизированные *_raw ниже остаются только для таблиц витрины.
+CREATE TABLE dwh.cdc_raw (
+    tbl       LowCardinality(String),
+    pk        String,
+    version   UInt128,
+    op        LowCardinality(String),
+    is_deleted UInt8,
+    commit_ts DateTime64(6),
+    data      JSON
+) ENGINE = MergeTree
+PARTITION BY toYYYYMM(commit_ts)
+ORDER BY (tbl, pk, version);
+
+CREATE MATERIALIZED VIEW dwh.cdc_raw_mv TO dwh.cdc_raw AS
+SELECT tbl, pk, version, op, op = 'd' AS is_deleted, commit_ts, raw::JSON AS data
+FROM dwh.cdc_events
+WHERE tbl NOT IN ('debezium_heartbeat', 'debezium_signal');
 
 -- Мониторинг (ТЗ п. 12): лаг watermark от now()
 CREATE VIEW dwh.cdc_status AS
