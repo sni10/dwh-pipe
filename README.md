@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/sni10/dwh-pipe?sort=semver)](https://github.com/sni10/dwh-pipe/releases)
 [![Last commit](https://img.shields.io/github/last-commit/sni10/dwh-pipe)](https://github.com/sni10/dwh-pipe/commits/main)
 
-Забирает все изменения из MySQL в ClickHouse, не нагружая прод:
+Забирает все изменения из нескольких серверов MySQL в ClickHouse, не нагружая прод:
 
 - **Слой 1** — каждая версия каждой строки каждой таблицы.
 - **Слой 2, витрина** — на каждое событие заказа одна строка, где рядом лежат заказ, товар, его цена, клиент, оплаты, доставка — **такими, какими они были в тот момент**.
@@ -12,26 +12,29 @@
 ## Главное
 
 1. **Версия — из самого binlog** (время коммита + позиция), а не из времени обработки. Порядок событий всегда настоящий, повторные доставки и пересборки ничего не ломают.
-2. **Watermark поверх одного упорядоченного потока.** Строка витрины собирается только тогда, когда все предшествующие изменения точно на месте. Справочник не той версии попасть не может.
+2. **Watermark поверх упорядоченных потоков, минимум по серверам.** Строка витрины собирается только тогда, когда все предшествующие изменения со всех серверов точно на месте. Справочник не той версии попасть не может.
 3. **Строки создают только события заказа, справочники подставляются по версии.** Каждая строка — честный снимок на момент события, без лавины строк, когда меняется товар или категория.
 
 ## Как это работает
 
-1. MySQL пишет каждое изменение в свой журнал (**binlog**) — это он делает и без нас.
-2. **Debezium** читает binlog и шлёт изменения таблиц из белого списка в **Kafka** — одной очередью, в порядке коммитов.
+1. MySQL пишет каждое изменение в свой журнал (**binlog**) — это он делает и без нас. На стенде два сервера: `mysql` (магазин) и `mysql-wms` (склад).
+2. **Debezium** читает binlog каждого сервера и шлёт изменения таблиц из белого списка в **Kafka** — на сервер одна очередь, в порядке коммитов.
 3. **ClickHouse** складывает их в **слой 1**: все — в общую `cdc_raw`, таблицы витрины — ещё и в типизированные `*_raw`.
 4. **Воркер** собирает из слоя 1 **витрину** `wide_history`.
 
 ```mermaid
 flowchart LR
-    subgraph MySQL
-        T[(shop.*<br/>11 таблиц)]
-        HB[(debezium_heartbeat<br/>EVENT раз в 5 с)]
+    subgraph mysql
+        T[(shop.*<br/>9 таблиц + heartbeat)]
+    end
+    subgraph mysql-wms
+        TW[(wms.*<br/>склад + heartbeat)]
     end
 
-    T -- binlog ROW/FULL, GTID --> DBZ[Debezium]
-    HB -- binlog --> DBZ
-    DBZ -- unwrap + route --> K[[Kafka<br/>dwh.cdc · 1 партиция]]
+    T -- binlog --> DBZ[Debezium: shop]
+    TW -- binlog --> DBW[Debezium: wms]
+    DBZ --> K[[Kafka<br/>dwh.cdc.shop · 1 партиция]]
+    DBW --> KW[[Kafka<br/>dwh.cdc.wms · 1 партиция]]
 
     subgraph ClickHouse
         Q[cdc_queue<br/>Kafka engine] --> E[cdc_events<br/>Null · version]
@@ -39,12 +42,12 @@ flowchart LR
         E --> R1[(orders_raw)]
         E --> R2[(products_raw)]
         E --> R3[(... _raw)]
-        E --> P[(cdc_progress<br/>watermark)]
+        E --> P[(cdc_progress<br/>watermark по серверам<br/>общий = минимум)]
         WH[(wide_history<br/>все версии · TTL 10 лет)] --> WC[(wide_current<br/>актуальное)]
         WP[(wide_progress)]
     end
 
-    K --> Q
+    K & KW --> Q
     R1 & R2 & R3 --> B{{layer2/worker.py<br/>порции · ASOF JOIN}}
     P --> B
     WP <--> B
@@ -54,17 +57,19 @@ flowchart LR
 ## Запуск
 
 ```bash
-docker compose up -d                                                         # всё: схема, коннектор, слои 1 и 2
-docker compose exec mysql mysql -uroot -proot shop -e "CALL seed(100000)"    # тестовые данные
-docker compose exec mysql mysql -uroot -proot shop -e "CALL churn(3000)"     # нагрузка: 3000 транзакций
-bash reconcile.sh                                                            # сверка MySQL vs ClickHouse
+docker compose up -d                                                              # всё: схема, коннекторы, слои 1 и 2
+docker compose exec mysql mysql -uroot -proot shop -e "CALL seed(100000)"         # тестовые данные: магазин
+docker compose exec mysql-wms mysql -uroot -proot wms -e "CALL seed_wms(100000)"  # и склад
+docker compose exec mysql mysql -uroot -proot shop -e "CALL churn(3000)"          # нагрузка: 3000 транзакций
+docker compose exec mysql-wms mysql -uroot -proot wms -e "CALL churn_wms(1500)"   # движение остатков
+bash reconcile.sh                                                                 # сверка MySQL vs ClickHouse
 ```
 
-MySQL `3306` (root / root) · ClickHouse `8123`, `9000` (dwh / dwh) · Debezium `8083`. Память: ~2.9 ГБ на пике без MySQL.
+MySQL `3306`, склад `3307` (root / root) · ClickHouse `8123`, `9000` (dwh / dwh) · Debezium `8083`. Память: ~2.9 ГБ на пике без MySQL при одном сервере; под два коннектора куча Connect поднята на 256 МБ.
 
 Windows: `reconcile.sh` запускать из **Git Bash**. `bash` в PowerShell — это WSL, там docker работает, только если в Docker Desktop включена WSL integration.
 
-Состояние: `SELECT * FROM dwh.cdc_status` — слой 1, `SELECT * FROM dwh.wide_status` — витрина (`lag_sec` — отставание от MySQL).
+Состояние: `SELECT * FROM dwh.cdc_status` — слой 1 по серверам (`*` — общий watermark), `SELECT * FROM dwh.wide_status` — витрина (`lag_sec` — отставание от MySQL).
 
 ## Пример: один заказ
 
@@ -96,7 +101,7 @@ Windows: `reconcile.sh` запускать из **Git Bash**. `bash` в PowerShe
 
 | таблица | что в ней |
 |---|---|
-| `dwh.cdc_raw` | **все** таблицы из белого списка; строка целиком в `data` (JSON), ключ — в `pk`. Новая колонка — ничего делать не надо |
+| `dwh.cdc_raw` | **все** таблицы из белого списка всех серверов; сервер — в `src`, строка целиком в `data` (JSON), ключ — в `pk`. Новая колонка — ничего делать не надо |
 | `dwh.<таблица>_raw` | только таблицы витрины, каждая колонка со своим типом — быстрее |
 
 На каждое изменение строки — одна запись с `version`, `op` (`c`/`u`/`d`, `r` — снапшот), `is_deleted`, `commit_ts`. Состояние на любой момент — последняя версия каждой строки:
@@ -104,7 +109,7 @@ Windows: `reconcile.sh` запускать из **Git Bash**. `bash` в PowerShe
 ```sql
 SELECT pk, argMax(toDecimal64(data.price::String, 2), version) AS price
 FROM dwh.cdc_raw
-WHERE tbl = 'products'
+WHERE src = 'shop' AND tbl = 'products'
   AND version <= us_to_version(toUnixTimestamp64Micro(toDateTime64('2026-11-30 12:00:00', 6)))  -- убрать — текущее
 GROUP BY pk
 HAVING argMax(is_deleted, version) = 0;
@@ -114,20 +119,20 @@ HAVING argMax(is_deleted, version) = 0;
 
 ## Watermark
 
-**Watermark** — версия, до которой в ClickHouse доехало всё. Все таблицы идут одной очередью, поэтому если доехало событие 12:22:40, раньше него тоже всё на месте.
+**Watermark** — версия, до которой в ClickHouse доехало всё. Таблицы одного сервера идут одной очередью, поэтому если доехало событие 12:22:40, раньше него с этого сервера тоже всё на месте. Серверов несколько — общий watermark = **минимум** по ним: витрина ждёт самый медленный. Пока какой-то сервер из `dwh.cdc_sources` не прислал ни одного события, watermark = 0.
 
-Зачем: в примере товар подешевел за полсекунды до отгрузки. Если собрать строку отгрузки, пока смена цены ещё в пути, в неё навсегда попадёт старая цена. Поэтому воркер собирает только события старше `watermark − 5 с`, свежие ждут следующего прохода. В тишине watermark двигает heartbeat.
+Зачем: в примере товар подешевел за полсекунды до отгрузки. Если собрать строку отгрузки, пока смена цены ещё в пути, в неё навсегда попадёт старая цена. Поэтому воркер собирает только события старше `watermark − 5 с`, свежие ждут следующего прохода. В тишине watermark двигает heartbeat — на каждом сервере свой.
 
 ```mermaid
 sequenceDiagram
-    participant K as Kafka dwh.cdc
+    participant K as Kafka dwh.cdc.*
     participant R as *_raw
     participant P as cdc_progress
     participant W as worker.py
     participant S as wide_progress
 
     K->>R: события в порядке binlog (1 партиция)
-    K->>P: max(version)
+    K->>P: max(version) по серверу, общий = минимум
     Note over P: heartbeat двигает его и в простое
     loop пока есть что собирать, иначе пауза 5 с
         W->>S: lo = next_lo
@@ -148,7 +153,7 @@ sequenceDiagram
 
 ## Добавить таблицу
 
-В ClickHouse попадают только таблицы из белого списка `table.include.list` в `debezium/shop.json`. Новая таблица:
+В ClickHouse попадают только таблицы из белого списка `table.include.list` в `debezium/<сервер>.json`. Новая таблица:
 
 1. Дописать её в `table.include.list` и обновить коннектор:
 
@@ -171,16 +176,27 @@ SELECT count() FROM (SELECT argMax(is_deleted, version) AS d FROM dwh.cdc_raw WH
 ```
 
 - Таблица в другой базе того же MySQL — так же, `база.таблица` в `table.include.list`.
+- Сигнал — в `debezium_signal` того сервера, где таблица.
 - Таблица нужна **в витрине** — до выгрузки создать её типизированную `*_raw` по образцу в `clickhouse/init.sql`, добавить в `layer2/wide_build.sql` и пересобрать витрину: `TRUNCATE TABLE dwh.wide_progress`.
+
+## Добавить сервер MySQL
+
+1. `debezium/<сервер>.json` по образцу `wms.json`: свои `database.hostname`, `database.server.id`, `topic.prefix`, `table.include.list`, сигнальная таблица и маршрут в топик `dwh.cdc.<сервер>`. `connect-init` регистрирует все `debezium/*.json`.
+2. На сервере — `debezium_heartbeat` с EVENT и `debezium_signal`, пользователь `debezium` (как в `mysql-wms/init.sql`).
+3. Топик `dwh.cdc.<сервер>` — в `kafka-init` (`docker-compose.yml`) и в `kafka_topic_list` (`clickhouse/init.sql`); сервер — в `dwh.cdc_sources`.
+
+Одноимённые таблицы разных серверов не смешиваются: в `cdc_raw` ключ `(src, tbl, pk)`. Порядок между серверами — по времени коммита, поэтому часы серверов — через NTP.
 
 ## Файлы
 
 | Файл | Что |
 |---|---|
-| `mysql/init.sql`, `mysql/load.sql` | схема, heartbeat, сигналы, пользователь Debezium; `seed()`, `churn()` |
-| `debezium/shop.json` | коннектор |
+| `mysql/init.sql`, `mysql/load.sql` | магазин: схема, heartbeat, сигналы, пользователь Debezium; `seed()`, `churn()` |
+| `mysql-wms/init.sql`, `mysql-wms/load.sql` | склад, второй сервер: то же; `seed_wms()`, `churn_wms()` |
+| `debezium/*.json` | коннектор на сервер |
 | `clickhouse/init.sql` | версия, приём из Kafka, слой 1, watermark |
 | `clickhouse/layer2.sql` | таблицы витрины, прогресс воркера |
 | `clickhouse/low-memory*.xml` | настройки памяти ClickHouse |
 | `layer2/worker.py`, `plan.sql`, `wide_build.sql` | воркер витрины |
-| `reconcile.sh` | сверка MySQL vs ClickHouse |
+| `reconcile.sh` | сверка MySQL vs ClickHouse, включая остаток со второго сервера на момент события |
+| `LOADTEST.md` | нагрузочные тесты |

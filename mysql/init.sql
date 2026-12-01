@@ -29,18 +29,6 @@ CREATE TABLE products (
     is_active   TINYINT UNSIGNED NOT NULL DEFAULT 1
 );
 
-CREATE TABLE warehouses (
-    warehouse_id BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
-    city         VARCHAR(64) NOT NULL
-);
-
-CREATE TABLE stock (
-    product_id   BIGINT UNSIGNED NOT NULL,
-    warehouse_id BIGINT UNSIGNED NOT NULL,
-    qty          INT NOT NULL,
-    PRIMARY KEY (product_id, warehouse_id)
-);
-
 CREATE TABLE customers (
     customer_id BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
     email       VARCHAR(255) NOT NULL,
@@ -79,7 +67,7 @@ CREATE TABLE payments (
 CREATE TABLE shipments (
     shipment_id  BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
     order_id     BIGINT UNSIGNED NOT NULL,
-    warehouse_id BIGINT UNSIGNED NOT NULL,
+    warehouse_id BIGINT UNSIGNED NOT NULL,  -- склад живёт на другом сервере (mysql-wms)
     status       VARCHAR(16) NOT NULL,
     shipped_at   DATETIME(6) NULL,
     delivered_at DATETIME(6) NULL,
