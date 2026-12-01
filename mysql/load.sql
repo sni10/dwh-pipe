@@ -1,5 +1,6 @@
 -- Нагрузочный тест: CALL shop.seed(100000); затем CALL shop.churn(N) в нескольких сессиях.
--- Схема tools не захватывается Debezium (database.include.list=shop).
+-- Склад — на втором сервере: CALL wms.seed_wms(100000) / wms.churn_wms(N) в mysql-wms.
+-- Схема tools не захватывается Debezium (белый список в debezium/shop.json).
 
 CREATE DATABASE IF NOT EXISTS tools;
 CREATE TABLE tools.seq (n INT UNSIGNED PRIMARY KEY);
@@ -11,7 +12,7 @@ SELECT n FROM s;
 USE shop;
 DELIMITER //
 
--- ponytail: tools.seq = 1M строк → потолок ~330k товаров (stock = товары × 3); выше — увеличить seq
+-- ponytail: tools.seq = 1M строк → потолок 250k товаров (позиции = товары × 4); выше — увеличить seq
 CREATE PROCEDURE seed(IN p_products INT)
 BEGIN
     DECLARE n_cust  INT DEFAULT p_products DIV 2;
@@ -27,18 +28,10 @@ BEGIN
     INSERT INTO suppliers (supplier_id, name, country)
     SELECT n + 1, CONCAT('Supplier ', n + 1), ELT(1 + n % 3, 'RU', 'CN', 'TR') FROM tools.seq WHERE n < 1000;
 
-    INSERT INTO warehouses (warehouse_id, city)
-    SELECT n + 1, ELT(1 + n % 4, 'Moscow', 'Kazan', 'Novosibirsk', 'Ekaterinburg') FROM tools.seq WHERE n < 20;
-
     INSERT INTO products (product_id, category_id, brand_id, supplier_id, sku, name, price)
     SELECT n + 1, 21 + n % 480, 1 + (n * 7) % 2000, 1 + (n * 13) % 1000,
            CONCAT('SKU-', LPAD(n + 1, 9, '0')), CONCAT('Product ', n + 1), ROUND(1 + RAND() * 999, 2)
     FROM tools.seq WHERE n < p_products;
-
-    -- каждый товар на 3 разных складах
-    INSERT INTO stock (product_id, warehouse_id, qty)
-    SELECT n DIV 3 + 1, 1 + ((n DIV 3) * 7 + n % 3) % 20, FLOOR(RAND() * 100)
-    FROM tools.seq WHERE n < p_products * 3;
 
     INSERT INTO customers (customer_id, email, city, segment, created_at)
     SELECT n + 1, CONCAT('user', n + 1, '@example.com'),
@@ -132,9 +125,6 @@ BEGIN
 
         ELSEIF r < 0.85 THEN                              -- изменение цены
             UPDATE products SET price = ROUND(price * (0.9 + RAND() * 0.2), 2) WHERE product_id = pid;
-
-        ELSEIF r < 0.95 THEN                              -- движение остатков
-            UPDATE stock SET qty = GREATEST(0, qty + FLOOR(RAND() * 21) - 10) WHERE product_id = pid;
 
         ELSEIF r < 0.98 THEN                              -- перенос товара в другую категорию
             UPDATE products SET category_id = 21 + FLOOR(RAND() * 480) WHERE product_id = pid;

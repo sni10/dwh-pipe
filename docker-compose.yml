@@ -14,6 +14,22 @@ services:
       interval: 5s
       retries: 30
 
+  # второй сервер: складская система, свой binlog
+  mysql-wms:
+    image: mysql:8.4
+    command: --server-id=2 --log-bin=mysql-bin --gtid-mode=ON --enforce-gtid-consistency=ON --binlog-row-image=FULL
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: wms
+    mem_limit: 512m
+    ports: ["3307:3306"]
+    volumes:
+      - ./mysql-wms:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-proot"]
+      interval: 5s
+      retries: 30
+
   kafka:
     image: apache/kafka:3.9.0
     environment:
@@ -27,7 +43,7 @@ services:
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
-      KAFKA_NUM_PARTITIONS: 1  # ponytail: dwh.cdc автосоздаётся с 1 партицией; на проде создать явно
+      KAFKA_NUM_PARTITIONS: 1
       KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
     mem_limit: 1g
     healthcheck:
@@ -35,34 +51,42 @@ services:
       interval: 5s
       retries: 30
 
+  # топики источников создаются явно, до ClickHouse: иначе он подпишется раньше Debezium и не увидит топик, которого ещё нет
+  kafka-init:
+    image: apache/kafka:3.9.0
+    depends_on:
+      kafka: { condition: service_healthy }
+    entrypoint: ["sh", "-c", "for t in dwh.cdc.shop dwh.cdc.wms; do /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic $$t --partitions 1 || exit 1; done"]
+    restart: "no"
+
   connect:
     image: quay.io/debezium/connect:3.0
     depends_on:
       kafka: { condition: service_healthy }
       mysql: { condition: service_healthy }
+      mysql-wms: { condition: service_healthy }
     environment:
       BOOTSTRAP_SERVERS: kafka:9092
       GROUP_ID: dwh-connect
       CONFIG_STORAGE_TOPIC: connect_configs
       OFFSET_STORAGE_TOPIC: connect_offsets
       STATUS_STORAGE_TOPIC: connect_statuses
-      HEAP_OPTS: -Xms128m -Xmx512m  # по умолчанию в образе -Xmx2G
-    mem_limit: 896m  # куча 512m + ~350m вне кучи; на 768m работал впритык
+      HEAP_OPTS: -Xms128m -Xmx768m  # по умолчанию в образе -Xmx2G; два коннектора на 512m упирались в GC: 20–30k событий/с вместо 90k
+    mem_limit: 1152m  # куча 768m + ~350m вне кучи
     ports: ["8083:8083"]
     healthcheck:
       test: ["CMD", "curl", "-sf", "localhost:8083/connectors"]
       interval: 5s
       retries: 30
 
-  # регистрирует/обновляет коннектор (PUT идемпотентен) и выходит
+  # регистрирует/обновляет коннекторы (PUT идемпотентен) и выходит: debezium/<имя>.json → коннектор <имя>
   connect-init:
     image: curlimages/curl:8.11.1
     depends_on:
       connect: { condition: service_healthy }
     volumes:
       - ./debezium:/cfg:ro
-    command: ["-sf", "-X", "PUT", "-H", "Content-Type: application/json",
-              "--data", "@/cfg/shop.json", "http://connect:8083/connectors/shop/config"]
+    entrypoint: ["sh", "-c", "for f in /cfg/*.json; do curl -sf -X PUT -H 'Content-Type: application/json' --data @$$f http://connect:8083/connectors/$$(basename $$f .json)/config || exit 1; echo; done"]
     restart: "no"
 
   # сборщик слоя 2: только stdlib, без зависимостей
@@ -81,6 +105,8 @@ services:
 
   clickhouse:
     image: clickhouse/clickhouse-server:25.3
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
     environment:
       CLICKHOUSE_USER: dwh
       CLICKHOUSE_PASSWORD: dwh
