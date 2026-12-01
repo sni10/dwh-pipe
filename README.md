@@ -18,8 +18,8 @@
 ## Как это работает
 
 1. MySQL пишет каждое изменение в свой журнал (**binlog**) — это он делает и без нас.
-2. **Debezium** читает binlog и шлёт изменения в **Kafka** — все таблицы одной очередью, в порядке коммитов.
-3. **ClickHouse** складывает их в **слой 1**: все таблицы — в общую `cdc_raw`, таблицы витрины — ещё и в типизированные `*_raw`.
+2. **Debezium** читает binlog и шлёт изменения таблиц из белого списка в **Kafka** — одной очередью, в порядке коммитов.
+3. **ClickHouse** складывает их в **слой 1**: все — в общую `cdc_raw`, таблицы витрины — ещё и в типизированные `*_raw`.
 4. **Воркер** собирает из слоя 1 **витрину** `wide_history`.
 
 ```mermaid
@@ -35,7 +35,7 @@ flowchart LR
 
     subgraph ClickHouse
         Q[cdc_queue<br/>Kafka engine] --> E[cdc_events<br/>Null · version]
-        E --> CR[(cdc_raw<br/>все таблицы · JSON)]
+        E --> CR[(cdc_raw<br/>белый список · JSON)]
         E --> R1[(orders_raw)]
         E --> R2[(products_raw)]
         E --> R3[(... _raw)]
@@ -96,7 +96,7 @@ Windows: `reconcile.sh` запускать из **Git Bash**. `bash` в PowerShe
 
 | таблица | что в ней |
 |---|---|
-| `dwh.cdc_raw` | **все** таблицы MySQL; строка целиком в `data` (JSON), ключ — в `pk`. Новая таблица или колонка — ничего делать не надо |
+| `dwh.cdc_raw` | **все** таблицы из белого списка; строка целиком в `data` (JSON), ключ — в `pk`. Новая колонка — ничего делать не надо |
 | `dwh.<таблица>_raw` | только таблицы витрины, каждая колонка со своим типом — быстрее |
 
 На каждое изменение строки — одна запись с `version`, `op` (`c`/`u`/`d`, `r` — снапшот), `is_deleted`, `commit_ts`. Состояние на любой момент — последняя версия каждой строки:
@@ -148,7 +148,15 @@ sequenceDiagram
 
 ## Добавить таблицу
 
-Все таблицы базы `shop` и так попадают в `cdc_raw`. Если в таблице **уже лежат данные**, которых ClickHouse не видел, — одна команда в MySQL:
+В ClickHouse попадают только таблицы из белого списка `table.include.list` в `debezium/shop.json`. Новая таблица:
+
+1. Дописать её в `table.include.list` и обновить коннектор:
+
+```bash
+docker compose up connect-init
+```
+
+2. Если в таблице **уже лежат данные** — выгрузить их, одна команда в MySQL:
 
 ```sql
 INSERT INTO shop.debezium_signal (id, type, data)
@@ -162,7 +170,7 @@ SELECT count() FROM (SELECT argMax(is_deleted, version) AS d FROM dwh.cdc_raw WH
 -- = SELECT COUNT(*) FROM shop.supplier_ratings в MySQL
 ```
 
-- Таблица в другой базе MySQL — добавить базу в `database.include.list` (`debezium/shop.json`).
+- Таблица в другой базе того же MySQL — так же, `база.таблица` в `table.include.list`.
 - Таблица нужна **в витрине** — до выгрузки создать её типизированную `*_raw` по образцу в `clickhouse/init.sql`, добавить в `layer2/wide_build.sql` и пересобрать витрину: `TRUNCATE TABLE dwh.wide_progress`.
 
 ## Файлы
