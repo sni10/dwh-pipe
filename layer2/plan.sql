@@ -6,7 +6,7 @@ WITH
     {shards:UInt16} AS shards,
     {shard:UInt16} AS shard,
     us_to_version(5000000) AS delta,                                   -- Δ = 5 с (ТЗ п. 8.2)
-    (SELECT max(version) FROM dwh.cdc_progress) AS wm,
+    (SELECT version FROM dwh.cdc_watermark) AS wm,                     -- минимум по серверам-источникам
     (SELECT maxOrNull(v) FROM (
         SELECT v FROM (
                   SELECT version AS v FROM dwh.orders_raw      WHERE version >= lo AND commit_ts >= version_ts(lo) AND order_id % shards = shard

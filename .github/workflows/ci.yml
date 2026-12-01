@@ -44,8 +44,8 @@ jobs:
         run: python3 -m py_compile layer2/worker.py
       - name: Shell scripts parse
         run: bash -n reconcile.sh
-      - name: Debezium connector config is valid JSON
-        run: python3 -m json.tool debezium/shop.json > /dev/null
+      - name: Debezium connector configs are valid JSON
+        run: for f in debezium/*.json; do python3 -m json.tool "$f" > /dev/null; done
 
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

@@ -13,15 +13,17 @@ CREATE FUNCTION IF NOT EXISTS version_ts AS (v) ->
 CREATE FUNCTION IF NOT EXISTS j_ts  AS (raw, k) -> fromUnixTimestamp64Micro(JSONExtract(raw, k, 'Nullable(Int64)'));
 CREATE FUNCTION IF NOT EXISTS j_dec AS (raw, k) -> toDecimal64(JSONExtractString(raw, k), 2);
 
--- ===== Источник: один топик, все таблицы =====
+-- ===== Источники: топик на сервер MySQL (dwh.cdc.<src>), по одной партиции =====
+-- Один читатель на все топики. Новый сервер: топик сюда + строка в dwh.cdc_sources.
 CREATE TABLE dwh.cdc_queue (raw String)
 ENGINE = Kafka SETTINGS
     kafka_broker_list = 'kafka:9092',
-    kafka_topic_list  = 'dwh.cdc',
+    kafka_topic_list  = 'dwh.cdc.shop,dwh.cdc.wms',
     kafka_group_name  = 'ch_cdc',
     kafka_format      = 'JSONAsString';
 
 CREATE TABLE dwh.cdc_events (
+    src       LowCardinality(String),   -- сервер-источник: хвост имени топика
     tbl       LowCardinality(String),
     pk        String,                   -- ключ сообщения Kafka = первичный ключ строки MySQL ({"product_id":569})
     op        LowCardinality(String),
@@ -32,6 +34,7 @@ CREATE TABLE dwh.cdc_events (
 
 CREATE MATERIALIZED VIEW dwh.cdc_events_mv TO dwh.cdc_events AS
 SELECT
+    splitByChar('.', _topic)[-1]      AS src,
     JSONExtractString(raw, '__table') AS tbl,
     _key                              AS pk,
     JSONExtractString(raw, '__op')    AS op,
@@ -46,19 +49,31 @@ SELECT
 FROM dwh.cdc_queue;
 
 -- ===== Watermark (ТЗ п. 8) =====
+-- Свой по каждому источнику: внутри топика порядок binlog сохранён, max(version) = «всё до неё доехало».
 CREATE TABLE dwh.cdc_progress (
-    k       UInt8,
+    src     LowCardinality(String),
     version SimpleAggregateFunction(max, UInt128)
-) ENGINE = AggregatingMergeTree ORDER BY k;
+) ENGINE = AggregatingMergeTree ORDER BY src;
 
 CREATE MATERIALIZED VIEW dwh.cdc_progress_mv TO dwh.cdc_progress AS
-SELECT 0 AS k, max(version) AS version FROM dwh.cdc_events;
+SELECT src, max(version) AS version FROM dwh.cdc_events GROUP BY src;
+
+-- Ожидаемые источники. Пока хоть один не прислал ни одного события, общий watermark = 0:
+-- иначе витрина соберётся без его данных и не пересоберётся.
+CREATE TABLE dwh.cdc_sources (src String) ENGINE = MergeTree ORDER BY src;
+INSERT INTO dwh.cdc_sources VALUES ('shop'), ('wms');
+
+-- Общий watermark = минимум по источникам: всё до него доехало со всех серверов.
+CREATE VIEW dwh.cdc_watermark AS
+SELECT if(count() = (SELECT count() FROM dwh.cdc_sources), min(v), toUInt128(0)) AS version
+FROM (SELECT src, max(version) AS v FROM dwh.cdc_progress WHERE src IN (SELECT src FROM dwh.cdc_sources) GROUP BY src);
 
 -- ===== Общий слой 1: все таблицы MySQL в одной таблице =====
 -- Новая таблица или колонка в MySQL не требуют DDL здесь: строка целиком лежит в data.
 -- Одна вставка на пачку из Kafka вместо вставки в каждую *_raw → нет лавины мелких кусков на 150 таблицах.
 -- Типизированные *_raw ниже остаются только для таблиц витрины.
 CREATE TABLE dwh.cdc_raw (
+    src       LowCardinality(String),
     tbl       LowCardinality(String),
     pk        String,
     version   UInt128,
@@ -68,19 +83,19 @@ CREATE TABLE dwh.cdc_raw (
     data      JSON
 ) ENGINE = MergeTree
 PARTITION BY toYYYYMM(commit_ts)
-ORDER BY (tbl, pk, version);
+ORDER BY (src, tbl, pk, version);  -- src в ключе: одноимённые таблицы разных серверов не смешиваются
 
 CREATE MATERIALIZED VIEW dwh.cdc_raw_mv TO dwh.cdc_raw AS
-SELECT tbl, pk, version, op, op = 'd' AS is_deleted, commit_ts, raw::JSON AS data
+SELECT src, tbl, pk, version, op, op = 'd' AS is_deleted, commit_ts, raw::JSON AS data
 FROM dwh.cdc_events
 WHERE tbl NOT IN ('debezium_heartbeat', 'debezium_signal');
 
--- Мониторинг (ТЗ п. 12): лаг watermark от now()
+-- Мониторинг (ТЗ п. 12): лаг каждого источника и общего watermark от now()
 CREATE VIEW dwh.cdc_status AS
-SELECT max(version) AS watermark,
-       version_ts(watermark) AS watermark_ts,
-       dateDiff('millisecond', watermark_ts, now64(6)) / 1000 AS lag_sec
-FROM dwh.cdc_progress;
+SELECT src, version_ts(v) AS watermark_ts, dateDiff('millisecond', watermark_ts, now64(6)) / 1000 AS lag_sec
+FROM (SELECT src, max(version) AS v FROM dwh.cdc_progress GROUP BY src
+      UNION ALL SELECT '*' AS src, version AS v FROM dwh.cdc_watermark)
+ORDER BY src;
 
 -- ===== Слой 1 =====
 -- Хвост каждой таблицы: version, is_deleted, op, commit_ts (ТЗ п. 6.1)
